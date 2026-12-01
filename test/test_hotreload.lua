@@ -21,7 +21,7 @@ local function make_func(tag)
 end
 
 print("start sampling luaH_newkey during simulated hot-reload...")
-v.start("luaH_newkey", "hotreload.pro")
+assert(v.start("luaH_newkey", "hotreload.pro") == 0, "start failed")
 
 -- 模拟 20000 次热更循环，保证采样能打到 luaH_newkey
 for round = 1, 20000 do
@@ -33,6 +33,7 @@ for round = 1, 20000 do
     end
 end
 
-v.stop()
+local text, err = v.stop()
+assert(text, "stop failed: " .. tostring(err))
 print("done. no crash -> hot-reload safety OK")
 print("see hotreload.pro")

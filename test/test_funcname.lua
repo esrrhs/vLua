@@ -1,5 +1,6 @@
 -- test_funcname.lua
--- 验证 try_get_funcname_from_caller 的所有 case
+-- 验证 try_get_funcname_from_caller 的所有 case。
+-- 不依赖宿主 luac 或本地 ./pprof；用 tools/vlua -flame 检查帧名。
 package.cpath = "../bin/?.so;" .. package.cpath
 local v = require "libvlua"
 
@@ -79,15 +80,65 @@ local function run_all()
     end
 end
 
--- 验证字节码
-print("=== bytecode of run_all ===")
-os.execute("luac -l -l test_funcname.lua 2>&1 | grep -A1 'CALL' | head -40")
-
-print("\n=== sampling ===")
-v.start("luaV_execute", "funcname.pro")
+print("=== sampling ===")
+local ok, err = v.start("luaV_execute", "funcname.pro", 1)
+if ok ~= 0 then
+    error("v.start failed: " .. tostring(err))
+end
 run_all()
-local text = v.stop()
+local text, stop_err = v.stop()
+if not text then
+    error("v.stop failed: " .. tostring(stop_err))
+end
 print(text)
 
+local hits = tonumber(text:match("hits in target function%s*:%s*(%d+)"))
+if not hits or hits < 1 then
+    error("funcname workload produced no luaV_execute hits")
+end
+
+local function find_tool()
+    local candidates = {
+        os.getenv("VLUA_TOOL"),
+        "../bin/vlua",
+        "../tools/vlua",
+    }
+    for _, p in ipairs(candidates) do
+        if p and p ~= "" then
+            local f = io.open(p, "r")
+            if f then
+                f:close()
+                return p
+            end
+        end
+    end
+    return nil
+end
+
+local tool = find_tool()
+if not tool then
+    error("vlua converter not found (build tools/vlua); cannot validate function names")
+end
+
+local fl = "funcname.fl"
+local cmd = string.format("%s -i funcname.pro -flame %s", tool, fl)
+local rc = os.execute(cmd)
+if rc ~= 0 and rc ~= true then
+    error("vlua -flame failed: " .. cmd)
+end
+local f = io.open(fl, "r")
+if not f then
+    error("failed to read " .. fl)
+end
+local collapsed = f:read("*a")
+f:close()
 print("=== collapsed ===")
-os.execute("cd ../tools && ./vlua -i ../test/funcname.pro -pprof /tmp/funcname.prof 2>&1 && ./pprof --collapsed /tmp/funcname.prof 2>/dev/null")
+print(collapsed)
+
+local expected = { "'global_func'", "'table_func'", "'method_func'", "'upval_func'", "'local_func'" }
+for _, name in ipairs(expected) do
+    if not collapsed:find(name, 1, true) then
+        error("missing function name in collapsed stacks: " .. name)
+    end
+end
+print("function names OK")

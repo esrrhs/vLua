@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <map>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -90,10 +91,6 @@ static void vlog(const char *header, const char *file, const char *func, int pos
 // 采样配置
 // ----------------------------------------------------------------------------
 
-// 采样间隔（微秒）。10000us = 10ms = 100Hz，对齐 pLua 的 CPU_SAMPLE_ITER。
-// 100Hz 下 signal 投递本身的开销约 0.03%，可以长时间常开。
-static const int SAMPLE_INTERVAL_US = 10 * 1000;
-
 // Ring buffer 容量（条数）。100Hz 下可连续采样约 2.7 分钟不回绕。
 // 单条 Sample 约 16 KB（depth + 64 frames × 260 字节），1<<14 ≈ 256 MB
 // 虚拟内存预留；命中率较低时可采更长时间，回绕后老样本被覆盖、报告会
@@ -107,7 +104,7 @@ static const size_t SAMPLE_SRC_MAX = 127;
 static const int MAX_STACK_DEPTH = 64;
 
 // ----------------------------------------------------------------------------
-// 全局状态
+// 采样数据结构
 // ----------------------------------------------------------------------------
 
 // 一帧栈信息（自包含，不持有 Lua 堆指针）
@@ -125,34 +122,6 @@ struct Sample {
     int depth;                            // 有效帧数
     StackFrame frames[MAX_STACK_DEPTH];   // frames[0] = 栈底，frames[depth-1] = 栈顶
 };
-
-// 目标 C 函数的 PC 范围
-static uintptr_t g_target_addr = 0;
-static uintptr_t g_target_end  = 0;
-static std::string g_target_name;
-
-// 当前 profile 的 lua_State
-// 注意：signal handler 通过此全局访问，用 volatile 保证可见性
-static lua_State *volatile g_L = NULL;
-
-// 是否正在运行。signal handler 里用 volatile 读，start/stop 里在单线程
-// 主流程里写；SIGPROF 只打断当前线程，不存在跨线程写竞争。
-static volatile sig_atomic_t g_running = 0;
-
-// Ring buffer：单线程 Lua VM 假设下，signal handler 和主线程不会并发
-// 访问这些计数器：
-//  - SIGPROF handler 执行期间，同线程不会再收到第二个 SIGPROF
-//    （kernel 保证 handler 执行期间该信号被 masked）
-//  - stop() 在主线程走到 resolve_and_report 前已经关定时器 + pthread_sigmask
-//    栅栏，此时不会再有 handler 在跑
-// 因此用普通 volatile 计数器即可，避免原子操作开销。
-static Sample *g_samples = NULL;
-static volatile uint64_t g_sample_write_idx  = 0;  // 写入位置
-static volatile uint64_t g_sample_hit_count  = 0;  // 命中目标函数次数
-static volatile uint64_t g_sample_total_tick = 0;  // 总 SIGPROF 次数
-
-// 输出文件
-static std::string g_filename;
 
 // ----------------------------------------------------------------------------
 // 工具：从 ELF 拿到符号地址和大小
@@ -371,28 +340,6 @@ static inline uintptr_t get_pc_from_ucontext(const ucontext_t *uc) {
 #else
     return 0;
 #endif
-}
-
-// 检查地址是否在目标 C 函数范围内
-static inline int pc_in_target(uintptr_t addr) {
-    return addr >= g_target_addr && addr < g_target_end;
-}
-
-// 通过 backtrace() 获取被中断时的 C 调用栈，检查目标函数是否在调用链上。
-// backtrace() 使用 .eh_frame DWARF unwind info 回溯，不依赖 frame pointer，
-// 在 signal handler 中可以穿过 signal trampoline 拿到被中断代码的完整帧链。
-// 最大回溯 16 层，对 luaV_execute → 子函数的场景绰绰有余。
-static const int BACKTRACE_MAX_DEPTH = 64;
-
-static inline int check_target_in_backtrace(void) {
-    void *frames[BACKTRACE_MAX_DEPTH];
-    int n = backtrace(frames, BACKTRACE_MAX_DEPTH);
-    for (int i = 0; i < n; i++) {
-        if (pc_in_target((uintptr_t) frames[i])) {
-            return 1;
-        }
-    }
-    return 0;
 }
 
 // 判断 ci 是否是一个 Lua 函数帧（复制自 lstate.h 的 isLua 宏）
@@ -614,35 +561,277 @@ static inline int extract_frame(const CallInfo *ci, const lua_State *L,
     return 1;
 }
 
-static void signal_handler(int sig, siginfo_t *si, void *ucontext) {
-    (void) sig; (void) si;
+// ----------------------------------------------------------------------------
+// Per-lua_State sessions + process-wide SIGPROF
+//
+// The SIGPROF handler is process-wide (ITIMER_PROF) and must stay async-signal
+// safe: no Lua APIs, no allocation, no locks, no std:: containers. Sessions are
+// published to a fixed slot table while SIGPROF is blocked. Stopping one
+// session must not stop others.
+//
+// Sessions are not safe to start/stop or sample from multiple OS threads at
+// once; all API calls and VM execution for a profiled state must stay on the
+// same thread (same limitation as pLua).
+// ----------------------------------------------------------------------------
 
-    g_sample_total_tick++;
+static const uint32_t PLUA_PRO_MAGIC = 0x41554C50; // 'PLUA' LE
+static const uint32_t PLUA_PRO_VERSION_V2 = 2;
+static const uint32_t PLUA_PRO_KIND_CPU = 1;
+static const uint32_t PLUA_PRO_BACKEND_SIGPROF = 1;
+// vLua does not use a VM instruction hook for sampling; the v2 header still
+// requires a non-zero hook-step field for pLua-compatible tools.
+static const uint32_t PLUA_PRO_HOOK_STEP = 1;
 
-    if (!g_running) {
+static const int DEFAULT_CPU_INTERVAL_MS = 10;
+static const int MAX_SESSIONS = 64;
+
+static const int BACKTRACE_MAX_DEPTH = 64;
+
+struct ProfilerSession {
+    // Signal-handler fields (plain C types only).
+    lua_State *volatile L;
+    volatile sig_atomic_t running;
+    uintptr_t target_addr;
+    uintptr_t target_end;
+    Sample *samples;
+    volatile uint64_t write_idx;
+    volatile uint64_t hit_count;
+    volatile uint64_t total_tick;
+
+    // Main-thread only. The handler never touches these.
+    int interval_ms;
+    std::string target_name;
+    std::string filename;
+    std::string text_report;
+    std::string last_error;
+    std::string pending_func;
+    std::string pending_file;
+};
+
+static std::map<lua_State *, ProfilerSession *> g_sessions;
+static ProfilerSession *volatile g_active[MAX_SESSIONS];
+
+static int g_timer_users = 0;
+static int g_timer_interval_ms = 0;
+static int g_handlers_installed = 0;
+
+static int g_default_interval_ms = DEFAULT_CPU_INTERVAL_MS;
+static int g_defaults_loaded = 0;
+
+static std::string g_last_error;
+
+static const char *kSessionAnchorKey = "vlua.session_anchor";
+
+struct SessionAnchor {
+    lua_State *owner;
+};
+
+static void destroy_session(ProfilerSession *s);
+static void ensure_session_anchor(lua_State *L);
+static int start_impl(lua_State *L, const char *func_name, const char *file, int interval_ms);
+static int stop_impl(lua_State *L);
+
+static void set_error(ProfilerSession *s, const char *fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    g_last_error = buf;
+    if (s) {
+        s->last_error = buf;
+    }
+    VERR("%s", buf);
+}
+
+static void load_env_defaults() {
+    if (g_defaults_loaded) {
         return;
     }
-
-    ucontext_t *uc = (ucontext_t *) ucontext;
-    uintptr_t pc = get_pc_from_ucontext(uc);
-
-    // 快速路径：PC 直接在目标函数内，直接命中。
-    // 绝大多数不相关的 SIGPROF 在这里就 return 了。
-    int hit = pc_in_target(pc);
-    if (!hit) {
-        // PC 不在目标函数内，可能在目标函数调用的子函数里。
-        // 通过 backtrace() 回溯 C 调用栈，检查目标函数是否在调用链上。
-        if (!check_target_in_backtrace()) {
-            return;
+    g_defaults_loaded = 1;
+    const char *v = getenv("VLUA_CPU_INTERVAL_MS");
+    if (v && *v) {
+        char *end = NULL;
+        long n = strtol(v, &end, 10);
+        if (end != v && n > 0 && n < 1000000) {
+            g_default_interval_ms = (int) n;
         }
     }
+}
 
-    lua_State *L = g_L;
+static ProfilerSession *get_session(lua_State *L, int create) {
+    auto it = g_sessions.find(L);
+    if (it != g_sessions.end()) {
+        return it->second;
+    }
+    if (!create) {
+        return NULL;
+    }
+    load_env_defaults();
+    ProfilerSession *s = new ProfilerSession();
+    s->L = L;
+    s->running = 0;
+    s->target_addr = 0;
+    s->target_end = 0;
+    s->samples = NULL;
+    s->write_idx = 0;
+    s->hit_count = 0;
+    s->total_tick = 0;
+    s->interval_ms = g_default_interval_ms;
+    g_sessions[L] = s;
+    ensure_session_anchor(L);
+    return s;
+}
+
+static int session_anchor_gc(lua_State *L) {
+    SessionAnchor *a = (SessionAnchor *) lua_touserdata(L, 1);
+    if (!a || !a->owner) {
+        return 0;
+    }
+    lua_State *owner = a->owner;
+    a->owner = NULL;
+    auto it = g_sessions.find(owner);
+    if (it == g_sessions.end()) {
+        return 0;
+    }
+    destroy_session(it->second);
+    return 0;
+}
+
+static void ensure_session_anchor(lua_State *L) {
+    lua_getfield(L, LUA_REGISTRYINDEX, kSessionAnchorKey);
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_pushvalue(L, -1);
+        lua_setfield(L, LUA_REGISTRYINDEX, kSessionAnchorKey);
+    }
+    lua_pushlightuserdata(L, L);
+    lua_newtable(L);
+    SessionAnchor *a = (SessionAnchor *) lua_newuserdata(L, sizeof(SessionAnchor));
+    a->owner = L;
+    if (luaL_newmetatable(L, "vlua.session_anchor_mt")) {
+        lua_pushcfunction(L, session_anchor_gc);
+        lua_setfield(L, -2, "__gc");
+    }
+    lua_setmetatable(L, -2);
+    lua_setfield(L, -2, "anchor");
+    lua_pushthread(L);
+    lua_setfield(L, -2, "thread");
+    lua_rawset(L, -3);
+    lua_pop(L, 1);
+}
+
+static void detach_session_anchor(lua_State *L) {
+    lua_getfield(L, LUA_REGISTRYINDEX, kSessionAnchorKey);
+    if (lua_istable(L, -1)) {
+        lua_pushlightuserdata(L, L);
+        lua_rawget(L, -2);
+        if (lua_istable(L, -1)) {
+            lua_getfield(L, -1, "anchor");
+            SessionAnchor *a = (SessionAnchor *) lua_touserdata(L, -1);
+            if (a) {
+                a->owner = NULL;
+            }
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
+        lua_pushlightuserdata(L, L);
+        lua_pushnil(L);
+        lua_rawset(L, -3);
+    }
+    lua_pop(L, 1);
+}
+
+static void block_sigprof(sigset_t *old) {
+    sigset_t block;
+    sigemptyset(&block);
+    sigaddset(&block, SIGPROF);
+    pthread_sigmask(SIG_BLOCK, &block, old);
+}
+
+static void restore_sigmask(const sigset_t *old) {
+    pthread_sigmask(SIG_SETMASK, old, NULL);
+}
+
+static int publish_session(ProfilerSession *s) {
+    sigset_t old;
+    block_sigprof(&old);
+    int slot = -1;
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        if (g_active[i] == s) {
+            slot = i;
+            break;
+        }
+        if (slot < 0 && g_active[i] == NULL) {
+            slot = i;
+        }
+    }
+    int ok = 0;
+    if (slot >= 0) {
+        g_active[slot] = s;
+        ok = 1;
+    }
+    restore_sigmask(&old);
+    return ok;
+}
+
+static void unpublish_session(ProfilerSession *s) {
+    sigset_t old;
+    block_sigprof(&old);
+    s->running = 0;
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        if (g_active[i] == s) {
+            g_active[i] = NULL;
+        }
+    }
+    restore_sigmask(&old);
+}
+
+static int check_lua_version(lua_State *L, ProfilerSession *s) {
+    const lua_Number *ver = lua_version(L);
+    if (!ver) {
+        set_error(s, "vLua could not read lua_version(); expected Lua 5.3.x "
+                     "(vendored 5.3.6 private VM layout). Lua 5.4 is not supported.");
+        return -1;
+    }
+    int v = (int) *ver;
+    if (v != 503) {
+        set_error(s, "vLua requires Lua 5.3.x (vendored 5.3.6 private VM layout); "
+                     "this lua_State reports version %d. Lua 5.4 is not supported.", v);
+        return -1;
+    }
+    if (!ptr_aligned(L, 8) || !L->l_G || !ptr_aligned(L->l_G, 8)) {
+        set_error(s, "lua_State VM layout does not match Lua 5.3.6 private structs "
+                     "(l_G missing or unaligned). The host process must use a matching 5.3.x VM.");
+        return -1;
+    }
+    return 0;
+}
+
+static inline int session_pc_hit(const ProfilerSession *s, uintptr_t pc,
+                                 int have_bt, void **bt, int nbt) {
+    if (pc >= s->target_addr && pc < s->target_end) {
+        return 1;
+    }
+    if (!have_bt) {
+        return 0;
+    }
+    for (int i = 0; i < nbt; i++) {
+        uintptr_t addr = (uintptr_t) bt[i];
+        if (addr >= s->target_addr && addr < s->target_end) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void sample_session(ProfilerSession *s) {
+    lua_State *L = s->L;
     if (!L) {
         return;
     }
 
-    // ---- 架起 SEGV 安全网 ----
     if (sigsetjmp(tl_segv_jmp, 1) != 0) {
         tl_segv_armed = 0;
         return;
@@ -654,7 +843,6 @@ static void signal_handler(int sig, siginfo_t *si, void *ucontext) {
         return;
     }
 
-    // ---- 遍历 ci 链，先收集所有 Lua 帧的 ci 指针 ----
     const CallInfo *lua_cis[MAX_STACK_DEPTH];
     int num_lua_cis = 0;
 
@@ -668,10 +856,7 @@ static void signal_handler(int sig, siginfo_t *si, void *ucontext) {
         }
         ci = ci->previous;
     }
-    // lua_cis[0] = 栈顶，lua_cis[num-1] = 栈底
 
-    // ---- 提取每帧信息，传递 caller 的 Proto+pc 用于推导函数名 ----
-    // 对于 lua_cis[i]，它的 caller 是 lua_cis[i+1]（更深一层）
     StackFrame tmp_frames[MAX_STACK_DEPTH];
     int tmp_depth = 0;
 
@@ -679,7 +864,6 @@ static void signal_handler(int sig, siginfo_t *si, void *ucontext) {
         const Proto *caller_p = NULL;
         int caller_pc = -1;
 
-        // 找 caller 帧（更深一层的 Lua 帧）
         if (i + 1 < num_lua_cis) {
             const CallInfo *caller_ci = lua_cis[i + 1];
             StkId caller_func = caller_ci->func;
@@ -712,126 +896,186 @@ static void signal_handler(int sig, siginfo_t *si, void *ucontext) {
 
     tl_segv_armed = 0;
 
-    if (tmp_depth == 0) {
+    if (tmp_depth == 0 || !s->samples) {
         return;
     }
 
-    // ---- 写入 ring buffer：翻转为栈底在前（和 pLua 一致）----
-    uint64_t idx = g_sample_write_idx++;
-    Sample *slot = &g_samples[idx & (RING_BUFFER_SIZE - 1)];
+    uint64_t idx = s->write_idx++;
+    Sample *slot = &s->samples[idx & (RING_BUFFER_SIZE - 1)];
     slot->depth = tmp_depth;
     for (int i = 0; i < tmp_depth; i++) {
         slot->frames[i] = tmp_frames[tmp_depth - 1 - i];
     }
-
-    g_sample_hit_count++;
+    s->hit_count++;
 }
 
-// ----------------------------------------------------------------------------
-// start / stop
-// ----------------------------------------------------------------------------
-
-static int start_impl(lua_State *L, const char *func_name, const char *file) {
-    if (g_running) {
-        VERR("vlua already running");
-        return -1;
+static unsigned peek_nccalls(ProfilerSession *s) {
+    lua_State *L = s->L;
+    if (!L) {
+        return 0;
     }
-
-    // 预热 backtrace()：glibc 的 backtrace() 首次调用可能 dlopen
-    // libgcc_s.so 加载 unwind 支持，dlopen 不是 async-signal-safe，
-    // 如果第一次调用发生在 SIGPROF handler 里、且被打断的代码刚好
-    // 持有 dynamic loader 锁，会死锁。这里在主线程提前触发一次，
-    // 保证后续 signal handler 里 backtrace() 不会再走 dlopen 路径。
-    {
-        void *warmup_frames[1];
-        (void) backtrace(warmup_frames, 1);
+    if (sigsetjmp(tl_segv_jmp, 1) != 0) {
+        tl_segv_armed = 0;
+        return 0;
     }
-
-    uintptr_t addr = 0;
-    size_t size = 0;
-    if (resolve_symbol(func_name, &addr, &size) != 0) {
-        VERR("resolve_symbol(%s) failed", func_name);
-        return -1;
+    tl_segv_armed = 1;
+    unsigned n = 0;
+    if (ptr_aligned(L, 8)) {
+        n = (unsigned) L->nCcalls;
     }
+    tl_segv_armed = 0;
+    return n;
+}
 
-    g_target_name = func_name;
-    g_target_addr = addr;
-    g_target_end  = addr + size;
-    g_filename    = file;
-    g_L           = L;
+static void signal_handler(int sig, siginfo_t *si, void *ucontext) {
+    (void) sig;
+    (void) si;
 
-    // 分配 ring buffer
-    if (!g_samples) {
-        g_samples = (Sample *) calloc(RING_BUFFER_SIZE, sizeof(Sample));
-        if (!g_samples) {
-            VERR("alloc ring buffer failed");
-            return -1;
+    ucontext_t *uc = (ucontext_t *) ucontext;
+    uintptr_t pc = get_pc_from_ucontext(uc);
+
+    ProfilerSession *hits[MAX_SESSIONS];
+    unsigned ncc[MAX_SESSIONS];
+    int nhit = 0;
+    int need_bt = 0;
+
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        ProfilerSession *s = g_active[i];
+        if (!s || !s->running) {
+            continue;
         }
-    } else {
-        memset(g_samples, 0, sizeof(Sample) * RING_BUFFER_SIZE);
+        s->total_tick++;
+        if (pc < s->target_addr || pc >= s->target_end) {
+            need_bt = 1;
+        }
     }
-    g_sample_write_idx = 0;
-    g_sample_hit_count = 0;
-    g_sample_total_tick = 0;
 
-    // 安装 SIGPROF handler，保存原 handler 用于 stop 时恢复
+    void *frames[BACKTRACE_MAX_DEPTH];
+    int nframes = 0;
+    if (need_bt) {
+        nframes = backtrace(frames, BACKTRACE_MAX_DEPTH);
+    }
+
+    unsigned max_ncc = 0;
+    int any_hit = 0;
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        ProfilerSession *s = g_active[i];
+        if (!s || !s->running) {
+            continue;
+        }
+        if (!session_pc_hit(s, pc, need_bt, frames, nframes)) {
+            continue;
+        }
+        unsigned n = peek_nccalls(s);
+        hits[nhit] = s;
+        ncc[nhit] = n;
+        nhit++;
+        any_hit = 1;
+        if (n > max_ncc) {
+            max_ncc = n;
+        }
+    }
+    if (!any_hit) {
+        return;
+    }
+
+    // One running session: sample it (backward compatible, including C-API
+    // calls where nCcalls may be 0). Several sessions: prefer the lua_State
+    // that is actually inside the VM (highest nCcalls).
+    for (int i = 0; i < nhit; i++) {
+        if (nhit > 1 && ncc[i] < max_ncc) {
+            continue;
+        }
+        sample_session(hits[i]);
+    }
+}
+
+static int install_handlers() {
+    if (g_handlers_installed) {
+        return 0;
+    }
+
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = signal_handler;
     sa.sa_flags = SA_RESTART | SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
     if (sigaction(SIGPROF, &sa, &g_prev_sigprof) != 0) {
-        VERR("sigaction(SIGPROF) failed: %s", strerror(errno));
+        set_error(NULL, "sigaction(SIGPROF) failed: %s", strerror(errno));
         return -1;
     }
 
-    // 安装 SIGSEGV/SIGBUS 兜底 handler（只在 vlua 采样区间接管）
     struct sigaction sa_segv;
     memset(&sa_segv, 0, sizeof(sa_segv));
     sa_segv.sa_sigaction = segv_handler;
-    // SA_NODEFER 允许 handler 内再次触发同信号（siglongjmp 后不阻塞）
     sa_segv.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigemptyset(&sa_segv.sa_mask);
     if (sigaction(SIGSEGV, &sa_segv, &g_prev_sigsegv) != 0) {
-        VERR("sigaction(SIGSEGV) failed: %s", strerror(errno));
+        set_error(NULL, "sigaction(SIGSEGV) failed: %s", strerror(errno));
         sigaction(SIGPROF, &g_prev_sigprof, NULL);
         return -1;
     }
     if (sigaction(SIGBUS, &sa_segv, &g_prev_sigbus) != 0) {
-        VERR("sigaction(SIGBUS) failed: %s", strerror(errno));
+        set_error(NULL, "sigaction(SIGBUS) failed: %s", strerror(errno));
         sigaction(SIGSEGV, &g_prev_sigsegv, NULL);
         sigaction(SIGPROF, &g_prev_sigprof, NULL);
         return -1;
     }
-
-    g_running = 1;
-
-    // 启动定时器
-    struct itimerval timer;
-    timer.it_interval.tv_sec  = 0;
-    timer.it_interval.tv_usec = SAMPLE_INTERVAL_US;
-    timer.it_value = timer.it_interval;
-    if (setitimer(ITIMER_PROF, &timer, NULL) != 0) {
-        VERR("setitimer failed: %s", strerror(errno));
-        g_running = 0;
-        return -1;
-    }
-
-    printf("vlua started: target=%s addr=%p size=%zu file=%s\n",
-           func_name, (void*)addr, size, file);
+    g_handlers_installed = 1;
     return 0;
 }
 
+static void uninstall_handlers() {
+    if (!g_handlers_installed) {
+        return;
+    }
+    sigaction(SIGSEGV, &g_prev_sigsegv, NULL);
+    sigaction(SIGBUS, &g_prev_sigbus, NULL);
+    sigaction(SIGPROF, &g_prev_sigprof, NULL);
+    g_handlers_installed = 0;
+}
+
+static int start_timer(int interval_ms) {
+    if (g_timer_users > 0) {
+        if (g_timer_interval_ms != interval_ms) {
+            return -1;
+        }
+        g_timer_users++;
+        return 0;
+    }
+    struct itimerval timer;
+    timer.it_interval.tv_sec = interval_ms / 1000;
+    timer.it_interval.tv_usec = (interval_ms % 1000) * 1000;
+    timer.it_value = timer.it_interval;
+    if (setitimer(ITIMER_PROF, &timer, NULL) != 0) {
+        set_error(NULL, "setitimer failed: %s", strerror(errno));
+        return -2;
+    }
+    g_timer_interval_ms = interval_ms;
+    g_timer_users = 1;
+    return 0;
+}
+
+static void stop_timer() {
+    if (g_timer_users <= 0) {
+        return;
+    }
+    g_timer_users--;
+    if (g_timer_users == 0) {
+        struct itimerval timer;
+        memset(&timer, 0, sizeof(timer));
+        setitimer(ITIMER_PROF, &timer, NULL);
+        g_timer_interval_ms = 0;
+        uninstall_handlers();
+    }
+}
+
 // ----------------------------------------------------------------------------
-// 报告聚合与输出
+// Report aggregation and .pro output (CPU v2 header + legacy body)
 // ----------------------------------------------------------------------------
 
-// pLua 兼容常量（与 plua.cpp / plua.go 一致）
 static const int PLUA_MAX_FUNC_NAME_SIZE = 127;
 static const int PLUA_MAX_STACK_SIZE = 64;
-
-// pLua 的 IGNORE_NAME 起始 ID 数量，vlua 不需要忽略名字，但 ID 从
-// VALID_MIN_ID 开始分配，保持和 pLua 工具链兼容。
 static const int VALID_MIN_ID = 9;
 
 struct CallStack {
@@ -860,18 +1104,18 @@ struct CallStackEqual {
     }
 };
 
-static void flush_file(int fd, const char *buf, size_t len) {
+static int flush_file(int fd, const char *buf, size_t len) {
     while (len > 0) {
         ssize_t r = write(fd, buf, len);
         if (r <= 0) {
-            break;
+            return 0;
         }
         buf += r;
         len -= r;
     }
+    return 1;
 }
 
-// 把 source 字符串单行化（load(str) 产生的 chunk source 含多行源码）
 static std::string sanitize_source(const std::string &in) {
     std::string s = in;
     for (char &c : s) {
@@ -885,12 +1129,10 @@ static std::string sanitize_source(const std::string &in) {
     return s;
 }
 
-// 为 StackFrame 生成 .pro 文件里的帧标识名：直接用预生成的 name 字段
 static std::string frame_name(const StackFrame &f) {
     return sanitize_source(f.name);
 }
 
-// 为 StackFrame 生成精确行号标识（用于文本报告 top hotspots）
 static std::string frame_line_name(const StackFrame &f) {
     char buf[256];
     std::string src = sanitize_source(f.source);
@@ -902,38 +1144,48 @@ static std::string frame_line_name(const StackFrame &f) {
     return buf;
 }
 
-// 写 pLua 兼容的 .pro 二进制文件。
-// 格式与 plua.cpp flush() 完全一致：
-//   [N 个 CallStack 条目]: count(int32) + CallStack{depth(int32) + stack[64](int32×64)}
-//   [M 个字符串条目]:      name(变长bytes) + name_len(int32) + id(int32)
-//   [尾部 4 字节]:          M(int32) = 字符串条目总数
-//
-// 每帧对应一个 string ID（"@file.lua:27"），完整栈直接映射为 CallStack。
-static void flush_pro_file(uint64_t to_scan) {
-    int fd = open(g_filename.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0666);
+// Write a pLua-compatible .pro file with CPU v2 metadata:
+//   header 24 bytes: magic, version=2, kind=CPU, backend=SIGPROF,
+//                    interval_ms, hook_step
+//   then the legacy body (call stacks + string table + count).
+// Legacy (no-magic) readers that walk from the tail still work.
+static int flush_pro_file(ProfilerSession *s, uint64_t to_scan) {
+    int fd = open(s->filename.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0666);
     if (fd < 0) {
-        VERR("open %s failed", g_filename.c_str());
-        return;
+        set_error(s, "open %s failed: %s", s->filename.c_str(), strerror(errno));
+        return -1;
+    }
+
+    uint32_t header[] = {
+        PLUA_PRO_MAGIC,
+        PLUA_PRO_VERSION_V2,
+        PLUA_PRO_KIND_CPU,
+        PLUA_PRO_BACKEND_SIGPROF,
+        (uint32_t) s->interval_ms,
+        PLUA_PRO_HOOK_STEP,
+    };
+    if (!flush_file(fd, (const char *) header, sizeof(header))) {
+        set_error(s, "write header to %s failed", s->filename.c_str());
+        close(fd);
+        return -1;
     }
 
     std::unordered_map<std::string, int> str2id;
     int next_id = VALID_MIN_ID;
-
-    // 为每个 Sample 构造 CallStack（用 string ID），聚合相同 CallStack 的计数
     std::unordered_map<CallStack, int, CallStackHash, CallStackEqual> cs_agg;
 
     for (uint64_t i = 0; i < to_scan; i++) {
-        const Sample &s = g_samples[i];
-        if (s.depth <= 0) {
+        const Sample &samp = s->samples[i];
+        if (samp.depth <= 0) {
             continue;
         }
 
         CallStack cs;
         memset(&cs, 0, sizeof(cs));
-        cs.depth = s.depth;
+        cs.depth = samp.depth;
 
-        for (int j = 0; j < s.depth; j++) {
-            std::string name = frame_name(s.frames[j]);
+        for (int j = 0; j < samp.depth; j++) {
+            std::string name = frame_name(samp.frames[j]);
             auto it = str2id.find(name);
             if (it == str2id.end()) {
                 str2id[name] = next_id;
@@ -943,11 +1195,9 @@ static void flush_pro_file(uint64_t to_scan) {
                 cs.stack[j] = it->second;
             }
         }
-
         cs_agg[cs]++;
     }
 
-    // 写 CallStack 条目
     for (auto &kv : cs_agg) {
         const CallStack &cs = kv.first;
         int count = kv.second;
@@ -955,12 +1205,10 @@ static void flush_pro_file(uint64_t to_scan) {
         flush_file(fd, (const char *) &cs, sizeof(cs));
     }
 
-    // 写字符串表
     int total_len = 0;
     for (auto &kv : str2id) {
         const std::string &str = kv.first;
         int id = kv.second;
-
         int len = (int) str.length();
         if (len > PLUA_MAX_FUNC_NAME_SIZE) {
             len = PLUA_MAX_FUNC_NAME_SIZE;
@@ -970,28 +1218,23 @@ static void flush_pro_file(uint64_t to_scan) {
         flush_file(fd, (const char *) &id, sizeof(id));
         total_len++;
     }
-
-    // 写尾部：字符串条目总数
     flush_file(fd, (const char *) &total_len, sizeof(total_len));
     close(fd);
+    return 0;
 }
 
-// 生成文本报告（返回 string，不写文件）
-// 统计维度：栈顶帧的 source:line（即直接触发目标 C 函数的 Lua 行）
-static std::string build_text_report(
+static std::string build_text_report(ProfilerSession *s,
     uint64_t total_hit, uint64_t total_tick, uint64_t written, uint64_t to_scan)
 {
-    // 按栈顶帧聚合
     struct LineCount { std::string name; uint64_t count; };
     std::unordered_map<std::string, uint64_t> top_agg;
 
     for (uint64_t i = 0; i < to_scan; i++) {
-        const Sample &s = g_samples[i];
-        if (s.depth <= 0) {
+        const Sample &samp = s->samples[i];
+        if (samp.depth <= 0) {
             continue;
         }
-        // 栈顶 = frames[depth-1]，文本报告用精确行号
-        std::string name = frame_line_name(s.frames[s.depth - 1]);
+        std::string name = frame_line_name(samp.frames[samp.depth - 1]);
         top_agg[name]++;
     }
 
@@ -1012,15 +1255,15 @@ static std::string build_text_report(
     std::string report;
 
     report += "====================  vLua sampling report  ====================\n";
-    snprintf(buf, sizeof(buf), "target function   : %s\n", g_target_name.c_str());
+    snprintf(buf, sizeof(buf), "target function   : %s\n", s->target_name.c_str());
     report += buf;
     snprintf(buf, sizeof(buf), "target addr range : [%p, %p)  size=%zu\n",
-            (void*) g_target_addr, (void*) g_target_end,
-            (size_t)(g_target_end - g_target_addr));
+            (void *) s->target_addr, (void *) s->target_end,
+            (size_t) (s->target_end - s->target_addr));
     report += buf;
-    snprintf(buf, sizeof(buf), "output file       : %s\n", g_filename.c_str());
+    snprintf(buf, sizeof(buf), "output file       : %s\n", s->filename.c_str());
     report += buf;
-    snprintf(buf, sizeof(buf), "sample interval   : %d us\n", SAMPLE_INTERVAL_US);
+    snprintf(buf, sizeof(buf), "sample interval   : %d ms\n", s->interval_ms);
     report += buf;
     snprintf(buf, sizeof(buf), "ring buffer size  : %zu\n", (size_t) RING_BUFFER_SIZE);
     report += buf;
@@ -1057,149 +1300,339 @@ static std::string build_text_report(
     }
     report += "\n";
     report += "================================================================\n";
-    report += "(use plua.go + pprof on the .pro file for full callstack / flamegraph)\n";
+    report += "(use tools/vlua -proto / -pprof / -flame on the .pro file for full callstacks)\n";
 
     return report;
 }
 
-// stop 返回的文本报告
-static std::string g_text_report;
+static int start_impl(lua_State *L, const char *func_name, const char *file, int interval_ms) {
+    load_env_defaults();
+    ProfilerSession *s = get_session(L, 1);
 
-static int stop_impl(lua_State *L) {
-    (void) L;
-    if (!g_running) {
-        VERR("vlua not running");
+    if (check_lua_version(L, s) != 0) {
+        return -1;
+    }
+    if (s->running) {
+        set_error(s, "vlua is already running on this lua_State; call stop() first");
+        return -1;
+    }
+    if (!func_name || !*func_name) {
+        set_error(s, "missing target C function name");
+        return -1;
+    }
+    if (!file || !*file) {
+        set_error(s, "missing output .pro path");
         return -1;
     }
 
-    // 先置 running 为 0，正在执行的 handler 走完当前这次后下次进来直接 return
-    g_running = 0;
+    int interval = interval_ms > 0 ? interval_ms : g_default_interval_ms;
+    if (interval <= 0) {
+        interval = DEFAULT_CPU_INTERVAL_MS;
+    }
+    if (g_timer_users > 0 && g_timer_interval_ms != interval) {
+        set_error(s, "SIGPROF interval is already %d ms (set by another lua_State); "
+                     "requested %d ms. Stop other sessions or use the same interval.",
+                  g_timer_interval_ms, interval);
+        return -1;
+    }
 
-    // 关闭定时器：此后不会再有新的 SIGPROF 产生
-    struct itimerval timer;
-    memset(&timer, 0, sizeof(timer));
-    setitimer(ITIMER_PROF, &timer, NULL);
+    {
+        void *warmup_frames[1];
+        (void) backtrace(warmup_frames, 1);
+    }
 
-    // 关键同步：确保当前线程没有在执行 handler。
-    // 方法：短暂阻塞 SIGPROF，再解除。阻塞/解除系统调用会确保内核
-    // 将任何 pending SIGPROF 要么投递要么丢弃，而已在执行的 handler
-    // 会在此系统调用返回前完成（同线程不能并发执行 signal handler）。
-    sigset_t block, old;
-    sigemptyset(&block);
-    sigaddset(&block, SIGPROF);
-    pthread_sigmask(SIG_BLOCK, &block, &old);
-    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    uintptr_t addr = 0;
+    size_t size = 0;
+    if (resolve_symbol(func_name, &addr, &size) != 0) {
+        set_error(s, "target C function '%s' not found (not in .dynsym or .symtab). "
+                     "The host binary may be stripped; verify with: nm <binary> | grep %s",
+                  func_name, func_name);
+        return -1;
+    }
 
-    // 此时可以安全读 ring buffer
-    uint64_t total_hit  = g_sample_hit_count;
-    uint64_t total_tick = g_sample_total_tick;
-    uint64_t written    = g_sample_write_idx;
-    uint64_t to_scan    = written < RING_BUFFER_SIZE ? written : RING_BUFFER_SIZE;
+    if (!s->samples) {
+        s->samples = (Sample *) calloc(RING_BUFFER_SIZE, sizeof(Sample));
+        if (!s->samples) {
+            set_error(s, "alloc ring buffer failed");
+            return -1;
+        }
+    } else {
+        memset(s->samples, 0, sizeof(Sample) * RING_BUFFER_SIZE);
+    }
+    s->write_idx = 0;
+    s->hit_count = 0;
+    s->total_tick = 0;
+    s->target_name = func_name;
+    s->target_addr = addr;
+    s->target_end = addr + size;
+    s->filename = file;
+    s->interval_ms = interval;
+    s->text_report.clear();
 
-    // 写 pLua 兼容的二进制 .pro 文件（完整栈）
-    flush_pro_file(to_scan);
+    if (install_handlers() != 0) {
+        if (g_last_error.size()) {
+            s->last_error = g_last_error;
+        }
+        return -1;
+    }
 
-    // 生成文本报告（栈顶帧聚合）
-    g_text_report = build_text_report(total_hit, total_tick, written, to_scan);
+    int timer_rc = start_timer(interval);
+    if (timer_rc != 0) {
+        if (timer_rc == -1) {
+            set_error(s, "SIGPROF interval is already %d ms (set by another lua_State); "
+                         "requested %d ms. Stop other sessions or use the same interval.",
+                      g_timer_interval_ms, interval);
+        } else if (s->last_error.empty() && !g_last_error.empty()) {
+            s->last_error = g_last_error;
+        }
+        if (g_timer_users == 0) {
+            uninstall_handlers();
+        }
+        return -1;
+    }
+
+    s->running = 1;
+    if (!publish_session(s)) {
+        s->running = 0;
+        stop_timer();
+        set_error(s, "too many concurrent vLua sessions (max %d)", MAX_SESSIONS);
+        return -1;
+    }
+
+    printf("vlua started: target=%s addr=%p size=%zu file=%s interval=%dms\n",
+           func_name, (void *) addr, size, file, interval);
+    return 0;
+}
+
+static int stop_impl(lua_State *L) {
+    ProfilerSession *s = get_session(L, 0);
+    if (!s || !s->running) {
+        set_error(s, "vlua is not running on this lua_State");
+        return -1;
+    }
+
+    // Drop this session first so other sessions keep receiving SIGPROF.
+    unpublish_session(s);
+    stop_timer();
+
+    uint64_t total_hit = s->hit_count;
+    uint64_t total_tick = s->total_tick;
+    uint64_t written = s->write_idx;
+    uint64_t to_scan = written < RING_BUFFER_SIZE ? written : RING_BUFFER_SIZE;
+
+    int wr = flush_pro_file(s, to_scan);
+    s->text_report = build_text_report(s, total_hit, total_tick, written, to_scan);
 
     printf("vlua stopped: %llu ticks, %llu hits (%.2f%%), report -> %s\n",
            (unsigned long long) total_tick,
            (unsigned long long) total_hit,
            total_tick > 0 ? 100.0 * total_hit / total_tick : 0.0,
-           g_filename.c_str());
+           s->filename.c_str());
 
-    // 恢复原 SIGSEGV/SIGBUS/SIGPROF handler
-    sigaction(SIGSEGV, &g_prev_sigsegv, NULL);
-    sigaction(SIGBUS,  &g_prev_sigbus,  NULL);
-    sigaction(SIGPROF, &g_prev_sigprof, NULL);
-
-    // 清理
-    g_L = NULL;
-    g_sample_write_idx = 0;
-    g_sample_hit_count = 0;
-    g_sample_total_tick = 0;
+    if (wr != 0) {
+        return -1;
+    }
     return 0;
 }
 
+static void destroy_session(ProfilerSession *s) {
+    if (!s) {
+        return;
+    }
+    lua_State *L = (lua_State *) s->L;
+    if (s->running) {
+        unpublish_session(s);
+        stop_timer();
+    } else {
+        unpublish_session(s);
+    }
+    if (s->samples) {
+        free(s->samples);
+        s->samples = NULL;
+    }
+    if (L) {
+        auto it = g_sessions.find(L);
+        if (it != g_sessions.end() && it->second == s) {
+            g_sessions.erase(it);
+        }
+        detach_session_anchor(L);
+    }
+    delete s;
+}
+
 // ----------------------------------------------------------------------------
-// Lua binding + hookso 注入接口
+// Lua binding + hookso injection entry points
 // ----------------------------------------------------------------------------
 
-// hookso 注入时的参数暂存
-static std::string g_pending_func_name;
-static std::string g_pending_filename;
-
-// lua_sethook 回调：在 Lua VM 安全上下文中执行真正的 start
 static void StartHandlerHook(lua_State *L, lua_Debug *par) {
     (void) par;
-    start_impl(L, g_pending_func_name.c_str(), g_pending_filename.c_str());
-    lua_sethook(L, 0, 0, 0);
+    lua_sethook(L, NULL, 0, 0);
+    ProfilerSession *s = get_session(L, 0);
+    const char *func = (s && !s->pending_func.empty()) ? s->pending_func.c_str() : "";
+    const char *file = (s && !s->pending_file.empty()) ? s->pending_file.c_str() : "";
+    start_impl(L, func, file, 0);
 }
 
-// lua_sethook 回调：在 Lua VM 安全上下文中执行真正的 stop
 static void StopHandlerHook(lua_State *L, lua_Debug *par) {
     (void) par;
+    lua_sethook(L, NULL, 0, 0);
     stop_impl(L);
-    lua_sethook(L, 0, 0, 0);
 }
 
-// hookso 注入入口：开始采样
-// hookso 可能在任意时刻注入调用此函数，不能直接操作 Lua 栈，
-// 因此只保存参数并通过 lua_sethook 延迟到 Lua VM 安全上下文执行。
-// 用法：hookso call $PID libvlua.so lrealstart i=$L s="luaH_getshortstr" s="./call.pro"
+// hookso injection: lrealstart(L, "luaH_getshortstr", "./call.pro")
+// Defers start_impl into a Lua VM-safe hook. Signature is unchanged.
 extern "C" int lrealstart(lua_State *L, const char *func_name, const char *file) {
-    if (g_running) {
-        VERR("start again, failed");
+    ProfilerSession *s = get_session(L, 1);
+    if (s->running) {
+        set_error(s, "vlua is already running on this lua_State; call stop() first");
         return -1;
     }
-
-    g_L = L;
-    g_pending_func_name = func_name;
-    g_pending_filename = file;
-
-    lua_sethook(g_L, StartHandlerHook, LUA_MASKCOUNT, 1);
-
+    s->pending_func = func_name ? func_name : "";
+    s->pending_file = file ? file : "";
+    lua_sethook(L, StartHandlerHook, LUA_MASKCOUNT, 1);
     VLOG("lrealstart %s %s", func_name, file);
     return 0;
 }
 
-// hookso 注入入口：停止采样
-// 通过 lua_sethook 延迟到 Lua VM 安全上下文执行 stop_impl。
-// 注意：不能在这里设 g_running = 0，否则 stop_impl 会因为 g_running==0 而提前返回，
-// 导致 .pro 文件不会被写入。g_running 的置零由 stop_impl 内部处理。
-// 用法：hookso call $PID libvlua.so lrealstop i=$L
+// hookso injection: lrealstop(L)
+// Defers stop_impl into a Lua VM-safe hook. Do not clear running here.
 extern "C" int lrealstop(lua_State *L) {
     lua_sethook(L, StopHandlerHook, LUA_MASKCOUNT, 1);
     VLOG("lrealstop");
     return 0;
 }
 
-// vlua.start(func_name, output_file)
+// vlua.start(func_name, output_file [, interval_ms]) -> 0 | nil, err
 static int l_start(lua_State *L) {
     const char *func_name = luaL_checkstring(L, 1);
     const char *file = luaL_checkstring(L, 2);
-    int ret = start_impl(L, func_name, file);
-    lua_pushinteger(L, ret);
-    return 1;
+    int interval = 0;
+    if (lua_gettop(L) >= 3 && !lua_isnil(L, 3)) {
+        interval = (int) luaL_checkinteger(L, 3);
+        if (interval <= 0) {
+            lua_pushnil(L);
+            lua_pushstring(L, "interval_ms must be a positive integer");
+            return 2;
+        }
+    }
+    int ret = start_impl(L, func_name, file, interval);
+    if (ret == 0) {
+        lua_pushinteger(L, 0);
+        return 1;
+    }
+    lua_pushnil(L);
+    lua_pushstring(L, g_last_error.empty() ? "vlua start failed" : g_last_error.c_str());
+    return 2;
 }
 
-// vlua.stop() -> string|nil
-// 成功时返回文本报告，失败返回 nil
+// vlua.stop() -> report | nil, err
 static int l_stop(lua_State *L) {
     int ret = stop_impl(L);
-    if (ret == 0) {
-        lua_pushstring(L, g_text_report.c_str());
+    ProfilerSession *s = get_session(L, 0);
+    if (ret == 0 && s) {
+        lua_pushstring(L, s->text_report.c_str());
+        return 1;
+    }
+    lua_pushnil(L);
+    lua_pushstring(L, g_last_error.empty() ? "vlua is not running on this lua_State"
+                                           : g_last_error.c_str());
+    return 2;
+}
+
+static int l_status(lua_State *L) {
+    ProfilerSession *s = get_session(L, 0);
+    lua_newtable(L);
+
+    lua_pushboolean(L, s && s->running);
+    lua_setfield(L, -2, "running");
+
+    if (s && !s->target_name.empty()) {
+        lua_pushstring(L, s->target_name.c_str());
     } else {
         lua_pushnil(L);
     }
+    lua_setfield(L, -2, "target");
+
+    if (s && !s->filename.empty()) {
+        lua_pushstring(L, s->filename.c_str());
+    } else {
+        lua_pushnil(L);
+    }
+    lua_setfield(L, -2, "output");
+
+    lua_pushinteger(L, s ? s->interval_ms : g_default_interval_ms);
+    lua_setfield(L, -2, "interval_ms");
+
+    lua_pushinteger(L, s ? (lua_Integer) s->write_idx : 0);
+    lua_setfield(L, -2, "samples");
+
+    lua_pushinteger(L, s ? (lua_Integer) s->total_tick : 0);
+    lua_setfield(L, -2, "ticks");
+
+    lua_pushinteger(L, s ? (lua_Integer) s->hit_count : 0);
+    lua_setfield(L, -2, "hits");
+
+    lua_pushstring(L, "sigprof");
+    lua_setfield(L, -2, "backend");
+
+    lua_newtable(L);
+    load_env_defaults();
+    lua_pushinteger(L, g_default_interval_ms);
+    lua_setfield(L, -2, "cpu_interval_ms");
+    lua_setfield(L, -2, "config");
+    return 1;
+}
+
+static int l_close(lua_State *L) {
+    ProfilerSession *s = get_session(L, 0);
+    if (!s) {
+        lua_pushinteger(L, 0);
+        return 1;
+    }
+    if (s->running) {
+        stop_impl(L);
+        s = get_session(L, 0);
+    }
+    if (s) {
+        destroy_session(s);
+    }
+    lua_pushinteger(L, 0);
+    return 1;
+}
+
+static int l_set_config(lua_State *L) {
+    load_env_defaults();
+    if (lua_istable(L, 1)) {
+        lua_getfield(L, 1, "cpu_interval_ms");
+        if (lua_isnumber(L, -1)) {
+            int v = (int) lua_tointeger(L, -1);
+            if (v > 0) {
+                g_default_interval_ms = v;
+            }
+        }
+        lua_pop(L, 1);
+    }
+    lua_pushinteger(L, 0);
+    return 1;
+}
+
+static int l_get_config(lua_State *L) {
+    load_env_defaults();
+    lua_newtable(L);
+    lua_pushinteger(L, g_default_interval_ms);
+    lua_setfield(L, -2, "cpu_interval_ms");
     return 1;
 }
 
 extern "C" int luaopen_libvlua(lua_State *L) {
     luaL_checkversion(L);
     luaL_Reg l[] = {
-        {"start", l_start},
-        {"stop",  l_stop},
+        {"start",      l_start},
+        {"stop",       l_stop},
+        {"status",     l_status},
+        {"close",      l_close},
+        {"set_config", l_set_config},
+        {"get_config", l_get_config},
         {NULL, NULL},
     };
     luaL_newlib(L, l);

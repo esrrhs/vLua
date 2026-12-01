@@ -19,7 +19,11 @@ jobs:
     - name: Install Dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y build-essential cmake golang-go graphviz google-perftools
+        # google-perftools binary package was removed on Ubuntu 26.04+;
+        # use the Go pprof binary for call-graph --dot in show.sh.
+        sudo apt-get install -y build-essential cmake golang-go graphviz
+        go install github.com/google/pprof@latest
+        echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
     - name: Configure CMake
       run: |
@@ -32,6 +36,11 @@ jobs:
     - name: Run Tests
       run: |
         ctest --test-dir build --output-on-failure
+
+    - name: Run Converter Tests
+      run: |
+        go test
+      working-directory: tools
 
     - name: Run Example & Test Visualization Tools
       run: |
