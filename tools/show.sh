@@ -68,8 +68,16 @@ elif command -v pprof >/dev/null 2>&1; then
 elif command -v google-pprof >/dev/null 2>&1; then
     PPROF_BIN="google-pprof"
 else
-    echo "Tip: pprof is not installed. Callgraph dot/png generation will be skipped."
-    echo "     Install gperftools/google-perftools to enable callgraph visualization."
+    # Go-installed pprof (google-perftools apt package is gone on newer Ubuntu).
+    GOPATH_BIN="$(go env GOPATH 2>/dev/null)/bin"
+    if [ -n "$GOPATH_BIN" ] && [ -x "$GOPATH_BIN/pprof" ]; then
+        PPROF_BIN="$GOPATH_BIN/pprof"
+    elif command -v go >/dev/null 2>&1 && go tool pprof -h >/dev/null 2>&1; then
+        PPROF_BIN="go tool pprof"
+    else
+        echo "Tip: pprof is not installed. Callgraph dot/png generation will be skipped."
+        echo "     Install with: go install github.com/google/pprof@latest"
+    fi
 fi
 
 # Check graphviz dot
@@ -83,7 +91,8 @@ for PRO_PATH in "${PRO_FILES[@]}"; do
     echo "Processing profile: $PRO_PATH"
 
     # 1. Convert .pro to flamegraph collapsed stacks
-    "$VLUA_BIN" -i "$PRO_PATH" -flame "$BASE_NAME.fl" -pprof "$BASE_NAME.prof"
+    "$VLUA_BIN" -i "$PRO_PATH" -flame "$BASE_NAME.fl" -pprof "$BASE_NAME.prof" -proto "$BASE_NAME.pb.gz"
+    echo "  -> Generated collapsed / legacy pprof / proto: $BASE_NAME.fl $BASE_NAME.prof $BASE_NAME.pb.gz"
 
     # 2. Generate Flamegraph SVG
     if [ -n "$FLAMEGRAPH_BIN" ]; then
@@ -96,7 +105,7 @@ for PRO_PATH in "${PRO_FILES[@]}"; do
 
     # 3. Generate call graph (.dot and .png) if pprof is available
     if [ -n "$PPROF_BIN" ]; then
-        if "$PPROF_BIN" --dot "$BASE_NAME.prof" > "$BASE_NAME.dot" 2>/dev/null; then
+        if $PPROF_BIN --dot "$BASE_NAME.prof" > "$BASE_NAME.dot" 2>/dev/null; then
             echo "  -> Generated dot file: $BASE_NAME.dot"
             if [ $HAS_DOT -eq 1 ]; then
                 dot -Tpng "$BASE_NAME.dot" -o "$BASE_NAME.png"

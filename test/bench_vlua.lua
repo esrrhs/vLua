@@ -1,4 +1,7 @@
 -- bench_vlua.lua - 测量 vlua 开启 vs 关闭的 workload 耗时
+-- Optional local experiment only. Not registered in ctest/CI:
+-- overhead is statistical and would be flaky as a pass/fail gate.
+-- Run: ../build/lua/lua53 bench_vlua.lua
 package.cpath = "../bin/?.so;" .. package.cpath
 local v = require "libvlua"
 

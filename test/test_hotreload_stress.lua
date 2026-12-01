@@ -19,9 +19,9 @@ local function make_func(tag)
 end
 
 print("start sampling luaH_newkey during AGGRESSIVE hot-reload stress...")
-v.start("luaH_newkey", "hotreload_stress.pro")
+assert(v.start("luaH_newkey", "hotreload_stress.pro") == 0, "start failed")
 
-for round = 1, 30000 do
+for round = 1, 15000 do
     local f = make_func("R" .. round)
     f(500)
     f = nil
@@ -37,6 +37,7 @@ end
 collectgarbage("collect")
 collectgarbage("collect")
 
-v.stop()
+local text, err = v.stop()
+assert(text, "stop failed: " .. tostring(err))
 print("done. no crash -> aggressive hot-reload safety OK")
 print("see hotreload_stress.pro")

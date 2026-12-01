@@ -54,6 +54,7 @@ src/lzio.h
 *.prof
 *.dot
 *.fl
+*.pb.gz
 *.svg
 test/*.png
 !test/getstr.png
